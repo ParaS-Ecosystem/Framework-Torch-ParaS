@@ -235,17 +235,75 @@ if(PTSYCL_CLANG_RT_BUILTINS)
     target_link_libraries(torch_paras_C PRIVATE "${PTSYCL_CLANG_RT_BUILTINS}")
 endif()
 
+# Preserve the existing CUDA runtime linkage contract.
 if(PTSYCL_CUDART_LIBRARY)
     target_link_libraries(torch_paras_C PRIVATE "${PTSYCL_CUDART_LIBRARY}")
 endif()
 
-# Note: still no amdhip64 link line, and no PTSYCL_ROCM_HOME include/link
-# directories -- the hip: SYCL flavor's own runtime dependency (if it has
-# one analogous to cuda_threadpool's libcudart need) hasn't been verified
-# the way the cuda: flavor's has been here. Revisit if/when hip:gfxXXX is
-# actually exercised on hardware -- see the earlier compiler-support-
-# matrix finding that this parascc install's public backend list is only
-# {host, cuda}, with AMD/HIP-ROCm still in Laxmikant's internal fork.
+# Native CUDA interoperability is specific to CUDA SYCL builds.
+if(PTSYCL_FLAVOR_DEFINE STREQUAL "PTSYCL_BACKEND_SYCL" AND
+   PTSYCL_PARASDEVICE_TARGET MATCHES "^cuda:")
+
+    if(NOT PTSYCL_CUDART_LIBRARY)
+        message(FATAL_ERROR
+            "CUDA native interoperability requires libcudart")
+    endif()
+
+    target_include_directories(torch_paras_C SYSTEM PRIVATE
+        "${PTSYCL_CUDA_HOME}/include")
+
+    target_compile_definitions(torch_paras_C PRIVATE
+        PTSYCL_CUDA_INTEROP)
+
+endif()
+
+# HIP native runtime for AMD GPU targets.
+if(PTSYCL_FLAVOR_DEFINE STREQUAL "PTSYCL_BACKEND_SYCL" AND
+   PTSYCL_PARASDEVICE_TARGET MATCHES "^hip:")
+
+    set(PTSYCL_ROCM_HOME "$ENV{PTSYCL_ROCM_HOME}"
+        CACHE PATH "ROCm installation prefix")
+
+    if(NOT PTSYCL_ROCM_HOME)
+        message(FATAL_ERROR
+            "Set PTSYCL_ROCM_HOME for the HIP build")
+    endif()
+
+    find_path(PTSYCL_HIP_INCLUDE_DIR
+        NAMES hip/hip_runtime_api.h
+        HINTS "${PTSYCL_ROCM_HOME}/include"
+        NO_DEFAULT_PATH)
+
+    find_library(PTSYCL_HIP_RUNTIME_LIBRARY
+        NAMES amdhip64
+        HINTS
+            "${PTSYCL_ROCM_HOME}/lib"
+            "${PTSYCL_ROCM_HOME}/lib64"
+        NO_DEFAULT_PATH)
+
+    if(NOT PTSYCL_HIP_INCLUDE_DIR OR
+       NOT PTSYCL_HIP_RUNTIME_LIBRARY)
+
+        message(FATAL_ERROR
+            "HIP headers or amdhip64 not found under "
+            "${PTSYCL_ROCM_HOME}")
+
+    endif()
+
+    target_include_directories(torch_paras_C SYSTEM PRIVATE
+        "${PTSYCL_HIP_INCLUDE_DIR}")
+
+    target_link_libraries(torch_paras_C PRIVATE
+        "${PTSYCL_HIP_RUNTIME_LIBRARY}")
+
+    target_compile_definitions(torch_paras_C PRIVATE
+        PTSYCL_HIP_INTEROP
+        __HIP_PLATFORM_AMD__)
+
+    message(STATUS
+        "HIP runtime: ${PTSYCL_HIP_RUNTIME_LIBRARY}")
+
+endif()
 
 # ------------------------------------------------------------------------------
 # Optional CLAP integration
@@ -393,9 +451,22 @@ list(APPEND PTSYCL_RPATHS
 if(PTSYCL_ENABLE_CLAP OR PTSYCL_ENABLE_CLAP_BLAS)
     list(APPEND PTSYCL_RPATHS "${PTSYCL_CLAP_LIBRARY_DIR}")
 endif()
+# Preserve the existing CUDA runtime search path.
 if(PTSYCL_CUDART_LIBRARY)
     get_filename_component(_ptsycl_cudart_dir "${PTSYCL_CUDART_LIBRARY}" DIRECTORY)
     list(APPEND PTSYCL_RPATHS "${_ptsycl_cudart_dir}")
+endif()
+
+# Extend runtime search paths for HIP SYCL builds.
+if(PTSYCL_FLAVOR_DEFINE STREQUAL "PTSYCL_BACKEND_SYCL" AND
+   PTSYCL_PARASDEVICE_TARGET MATCHES "^hip:")
+
+    get_filename_component(_ptsycl_hip_dir
+        "${PTSYCL_HIP_RUNTIME_LIBRARY}" DIRECTORY)
+
+    list(APPEND PTSYCL_RPATHS
+        "${_ptsycl_hip_dir}")
+
 endif()
 
 if(PTSYCL_FLAVOR_DEFINE STREQUAL "PTSYCL_BACKEND_SYCL")
@@ -411,3 +482,7 @@ set_target_properties(torch_paras_C PROPERTIES
 target_link_options(torch_paras_C PRIVATE
     --gcc-toolchain=${PTSYCL_GCC_TOOLCHAIN}
 )
+
+
+# Optional heterogeneous Triton GEMM bridge
+include("${CMAKE_CURRENT_SOURCE_DIR}/csrc/interop/device_gemm.cmake")

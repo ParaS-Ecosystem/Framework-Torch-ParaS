@@ -21,9 +21,11 @@
 
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
+#include <cstdint>
 
 #include "core/common.h"
 #include "core/allocator.h"
+#include "core/native_interop.h"
 #include "ops/clap_dnn_adapter.h"
 
 namespace py = pybind11;
@@ -105,4 +107,63 @@ PYBIND11_MODULE(_C, m) {
         py::gil_scoped_release no_gil;
         return ptsycl::clap_dnn::last_backend_name();
     });
+
+
+    // Internal vendor-neutral GPU interop API.
+    // The native stream remains owned by ParaS.
+
+    m.def("_native_interop_backend", [] {
+        return ptsycl::native_interop::backend_name();
+    });
+
+    m.def("_native_interop_info", [](int index) {
+        py::gil_scoped_release no_gil;
+        return ptsycl::native_interop::stream_info(index);
+    });
+
+    m.def("_native_pointer_device",
+          [](std::uintptr_t address) {
+        return ptsycl::native_interop::pointer_device(
+            address);
+    });
+
+#if defined(PTSYCL_BACKEND_SYCL) && defined(PTSYCL_CUDA_INTEROP)
+
+    // Internal experimental CUDA interop hook.
+    // ParaS retains ownership of the returned stream.
+    m.def("_native_cuda_stream", [](int index) -> std::uintptr_t {
+        TORCH_CHECK(
+            index >= 0,
+            "Invalid ParaS device index");
+
+        auto& q = ptsycl::Context::instance().queue(index);
+
+        TORCH_CHECK(
+            q.is_gpu(),
+            "_native_cuda_stream requires a GPU ParaS device");
+
+        std::uintptr_t result = 0;
+
+        q.sycl_queue().parasSYCL_enqueue_custom_operation(
+            [&](sycl::interop_handle ih) {
+                auto stream =
+                    ih.get_native_queue<sycl::backend::cuda>();
+
+                TORCH_CHECK(
+                    stream != nullptr,
+                    "ParaS returned a null native CUDA stream");
+
+                result =
+                    reinterpret_cast<std::uintptr_t>(stream);
+            });
+
+        TORCH_CHECK(
+            result != 0,
+            "ParaS returned an invalid native CUDA stream");
+
+        return result;
+    });
+
+#endif
+
 }
